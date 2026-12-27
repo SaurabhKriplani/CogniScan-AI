@@ -2,6 +2,8 @@
 
 Full-stack OCR and compliance inspector for **Indian packaged commodity labels** under the **Legal Metrology (Packaged Commodities) Rules, 2011** (as amended).
 
+**Live Demo:** https://cogni-scan-ai.vercel.app *(Backend: Render Free · ML API: Modal · LLM: Groq)*
+
 Combines **PaddleOCR** text detection/recognition, **median-height multi-column layout reconstruction**, optional **OpenCV preprocessing**, **Groq / Hugging Face LLM** extraction with **Pydantic schema validation & bounded retries**, and a **deterministic Python compliance engine** (zero LLM involvement for pass/fail checks).
 
 ---
@@ -66,6 +68,7 @@ CogniScan-AI/
 │   ├── layout.py
 │   ├── preprocessing.py
 │   ├── compliance.py
+│   ├── modal_app.py        # Modal serverless deployment (4 GiB RAM, 2 vCPU, scale-to-zero)
 │   ├── test_phase3.py
 │   ├── test_compliance.py
 │   ├── Dockerfile
@@ -151,17 +154,29 @@ PaddleOCR weights are persisted in the `paddle_cache` Docker volume so subsequen
 
 ---
 
-## Production Deployment Notes
+## Production Deployment
 
-Because `paddlepaddle`, `paddleocr`, and `opencv-contrib-python` require substantial RAM/disk and CPU time, deploying all three services onto Vercel + Render Free is **not recommended** for `ml-api`:
+Because `paddlepaddle`, `paddleocr`, and `opencv-contrib-python` require substantial RAM/disk and CPU time, the production deployment splits services across free/serverless tiers:
 
-| Service | Recommended Host | Notes |
+| Service | Host | Configuration |
 |---|---|---|
-| `frontend/` | **Vercel** | Static Vite build (~250 KB); set `VITE_API_URL` to your backend URL. |
-| `backend/` | **Render (Free)** | Lightweight Express proxy; fits comfortably in 512 MB RAM. Set `ML_API_URL` and `CORS_ORIGIN`. |
-| `ml-api/` | **Hugging Face Spaces (Docker)** | CPU Basic tier provides 2 vCPU / 16 GB RAM. Build with `PREFETCH_MODELS=true` and `PORT=7860` to avoid OOM and cold downloads. |
+| `frontend/` | **Vercel** | Static Vite build (`https://cogni-scan-ai.vercel.app`). Env: `VITE_API_URL`, `VITE_MAX_UPLOAD_MB=10`, `VITE_REQUEST_TIMEOUT_MS=300000`. |
+| `backend/` | **Render (Free)** | Dockerized Express proxy (`https://cogniscan-ai.onrender.com`). Root dir: `backend/`. Env: `ML_API_URL`, `CORS_ORIGIN`, `MAX_UPLOAD_MB=10`, `REQUEST_TIMEOUT_MS=300000`. |
+| `ml-api/` | **Modal** | Serverless ASGI app via `ml-api/modal_app.py` (`4 GiB RAM`, `2 vCPU`, `min_containers=0`, `max_containers=1`, `scaledown_window=300`, `timeout=300`). PaddleOCR weights are baked into the image at build time; secrets live in Modal Secret `cogniscan-secrets`. |
 
-The LLM itself runs remotely on Groq's servers, so it uses zero RAM on your host.
+The LLM itself runs remotely on Groq's servers, so it uses zero RAM on the container.
+
+### Deploying `ml-api` on Modal
+```powershell
+ml-api\.venv\Scripts\pip.exe install modal
+ml-api\.venv\Scripts\modal.exe setup
+ml-api\.venv\Scripts\modal.exe secret create cogniscan-secrets `
+  GROQ_API_KEY=gsk_your_real_key_here `
+  LLM_PROVIDER=groq `
+  LLM_MODEL=qwen/qwen3.8-27b `
+  CORS_ORIGINS=https://cogni-scan-ai.vercel.app,https://cogniscan-ai.onrender.com
+ml-api\.venv\Scripts\modal.exe deploy ml-api\modal_app.py
+```
 
 ---
 
@@ -206,15 +221,19 @@ ml-api\.venv\Scripts\python.exe eval\eval.py --ablate
 
 *Status: `eval/images/` has no labeled real commodity label photos yet. Replace `*Pending*` values only with measured output saved in `eval/results/`.*
 
-### Single-Image Timing Observation (Local CPU, Non-Benchmark)
-During manual smoke testing on a dense `1426×1080` dashboard screenshot (`proto1.png`, 85 detected text segments) with PaddleOCR 3.7 defaults on CPU (`enable_mkldnn=False`), two runs recorded `95.96s` and `152.33s` for the OCR stage alone. This is **not** a packaged-commodity accuracy benchmark, and highlights the primary performance bottleneck listed below.
+### Single-Image Timing Observations (Non-Benchmark)
+- **Live Modal run (`coke label.webp`, 62 OCR boxes, 2 vCPU / 4 GiB RAM):** `Preprocess: 0s`, `OCR: 21.7343s`, `LLM: 0.9643s`, `Total: 22.6986s` (via Vercel → Render → Modal → Groq).
+- **Local CPU smoke test (`proto1.png`, `1426×1080` dense dashboard screenshot, 85 boxes, `enable_mkldnn=False`):** two runs recorded `95.96s` and `152.33s` for the OCR stage alone.
+
+These are **not** packaged-commodity accuracy benchmarks, and highlight the OCR latency characteristics noted below.
 
 ---
 
 ## Limitations
 
 - **CPU OCR latency:** Default PaddleOCR 3.7 pipelines (which include document orientation classification and unwarping) are slow on CPU for dense/high-resolution images. Request timeouts default to `300s`; adding an async job queue or disabling unused sub-models after benchmarking with `eval.py` is the next optimization step.
-- **Heavy ML container footprint:** `ml-api` requires ~1.5–2+ GB RAM at runtime and will OOM on 512 MB free tiers (such as Render Free) or exceed serverless bundle limits on Vercel.
+- **Heavy ML container footprint:** `ml-api` requires ~1.5–2+ GB RAM at runtime and will OOM on 512 MB free tiers (such as Render Free) or exceed serverless bundle limits on Vercel, which is why it runs on Modal instead.
+- **Cold starts & scale-to-zero:** Modal (`min_containers=0`) and Render Free both spin down when idle, so the first request after inactivity incurs container wake-up latency (PaddleOCR weights are baked into the Modal image to avoid re-downloading).
 - **Compliance scope:** `compliance.py` checks extracted text and declarations deterministically against Legal Metrology (Packaged Commodities) Rules, 2011 (as amended). It **cannot** verify physical font sizes, Principal Display Panel (PDP) placement, over-stickering (`Rule 6(3)`), or category-specific exemptions (e.g., combo packs, alcoholic beverages, institutional/industrial packages). Output is not legal advice.
 - **Uncertain categories:** Without explicit product metadata (`is_imported`, `is_consumable`), `best_before` and `country_of_origin` fall back to `not_applicable` with an `uncertain: true` review flag when not detected.
 - **Bounding-box linking heuristic:** The UI maps OCR boxes to extracted fields using token/keyword overlap (`App.jsx`); short or heavily OCR-corrupted spans may appear as `Unmapped`.
